@@ -1,9 +1,9 @@
-//! Stops a scanned server, re-checking identity and guard rules first.
+//! Stops a scanned process, re-checking identity and guard rules first.
 
 use std::time::{Duration, Instant};
 
 use crate::guard::{self, Blocked, Subject, Viewer};
-use crate::scan::Server;
+use crate::process::ProcessRef;
 use crate::sys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub enum KillError {
 }
 
 /// True while the exact process seen by the scan is still running.
-pub fn is_running(server: &Server) -> bool {
+pub fn is_running(server: ProcessRef) -> bool {
     sys::bsd_info(server.pid).is_some_and(|info| info.started_at == server.started_at && !info.zombie)
 }
 
@@ -31,7 +31,7 @@ pub fn is_running(server: &Server) -> bool {
 ///
 /// The scan result may be stale by the time the user confirms, so the pid is
 /// matched against its start time again (pid reuse) and the guard re-run.
-pub fn stop(server: &Server, signal: Signal) -> Result<(), KillError> {
+pub fn stop(server: ProcessRef, signal: Signal) -> Result<(), KillError> {
     let Some(info) = sys::bsd_info(server.pid) else {
         return Ok(());
     };
@@ -52,7 +52,7 @@ pub fn stop(server: &Server, signal: Signal) -> Result<(), KillError> {
 }
 
 /// Polls until the process is gone or `timeout` passes. True if it exited.
-pub fn wait_for_exit(server: &Server, timeout: Duration) -> bool {
+pub fn wait_for_exit(server: ProcessRef, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if !is_running(server) {

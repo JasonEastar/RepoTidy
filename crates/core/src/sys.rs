@@ -174,3 +174,34 @@ pub fn send_signal(pid: i32, signal: c_int) -> std::io::Result<()> {
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
 }
+
+/// Mount points of writable local disks shown in Finder, apart from the
+/// system disk: external drives, but no network shares, disk images opened
+/// read-only, or simulator runtimes. Uses cached data, so it never waits for
+/// an unresponsive disk.
+pub fn browsable_volumes() -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a null buffer asks for the number of mounted file systems.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    // Room for a few disks mounted between the two calls.
+    let capacity = usize::try_from(count).unwrap_or(0) + 4;
+    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
+    let bytes = (capacity * size_of::<libc::statfs>()) as libc::c_int;
+    // SAFETY: the buffer is `bytes` long.
+    let filled = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    // SAFETY: the kernel initialised `filled` entries, never more than fit.
+    unsafe { mounts.set_len(usize::try_from(filled).unwrap_or(0).min(capacity)) };
+
+    let flags = |mount: &libc::statfs| mount.f_flags as i64;
+    mounts
+        .iter()
+        .filter(|mount| flags(mount) & i64::from(libc::MNT_LOCAL) != 0)
+        .filter(|mount| flags(mount) & i64::from(libc::MNT_RDONLY | libc::MNT_DONTBROWSE) == 0)
+        .map(|mount| {
+            // SAFETY: the kernel NUL-terminates f_mntonname.
+            let name = unsafe { std::ffi::CStr::from_ptr(mount.f_mntonname.as_ptr()) };
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        })
+        .filter(|path| path.starts_with("/Volumes"))
+        .collect()
+}

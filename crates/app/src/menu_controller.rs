@@ -1,29 +1,32 @@
-//! The one Objective-C object of the app: menu delegate + action target.
+//! Menu delegate and target of every menu action.
 //!
-//! Scanning happens only in `menuNeedsUpdate:`, i.e. when the user opens the
-//! menu. There are no timers, so the idle app sits in the run loop at 0% CPU.
+//! Ports and memory are scanned only in `menuNeedsUpdate:`, i.e. when the
+//! user opens the menu.
 
 use std::cell::RefCell;
-use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSMenu, NSMenuDelegate, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSWorkspace};
-use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSString, NSURL};
-use repotidy_core::kill::{stop, wait_for_exit};
-use repotidy_core::{KillError, Server, Signal, scan};
+use objc2_app_kit::{NSMenu, NSMenuDelegate, NSMenuItem};
+use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
+use repotidy_core::{HeavyProcess, Server, heavy_processes, netif, scan};
 
-use crate::menu_builder::{Builder, Symbols};
-use crate::{dialogs, strings};
+use crate::cleanup_window::CleanupWindow;
+use crate::menu_builder::{self, Snapshot};
+use crate::menu_kit::{Kit, Symbols};
+use crate::{actions, system};
 
-/// How long a server gets to exit after SIGTERM before we offer SIGKILL.
-const GRACE: Duration = Duration::from_secs(2);
+/// Processes below this footprint are not worth listing as memory hogs.
+const HEAVY_MIN_BYTES: u64 = 300_000_000;
+const HEAVY_LIMIT: usize = 8;
 
-#[derive(Default)]
 pub struct Ivars {
-    /// Result of the scan behind the currently built menu; rows index into it.
-    servers: RefCell<Vec<Server>>,
+    /// Data behind the currently built menus; row tags index into these.
+    pub servers: RefCell<Vec<Server>>,
+    pub heavy: RefCell<Vec<HeavyProcess>>,
+    pub cleanup: Retained<CleanupWindow>,
+    symbols: Symbols,
 }
 
 define_class!(
@@ -40,108 +43,93 @@ define_class!(
     unsafe impl NSMenuDelegate for MenuController {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let servers = scan();
-            let target: &AnyObject = self;
-            Builder { mtm: self.mtm(), target, symbols: Symbols::new() }.rebuild(menu, &servers);
-            *self.ivars().servers.borrow_mut() = servers;
+            self.refresh_main(menu);
         }
     }
 
     impl MenuController {
         #[unsafe(method(openServer:))]
         fn open_server(&self, sender: &NSMenuItem) {
-            let Some(server) = self.server_for(sender) else { return };
-            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&server.url())) {
-                NSWorkspace::sharedWorkspace().openURL(&url);
-            }
+            actions::open_server(self, sender);
         }
-
         #[unsafe(method(copyUrl:))]
         fn copy_url(&self, sender: &NSMenuItem) {
-            let Some(server) = self.server_for(sender) else { return };
-            let pasteboard = NSPasteboard::generalPasteboard();
-            pasteboard.clearContents();
-            // SAFETY: NSPasteboardTypeString is a plain AppKit constant.
-            pasteboard.setString_forType(&NSString::from_str(&server.url()), unsafe { NSPasteboardTypeString });
+            actions::copy_url(self, sender, false);
         }
-
+        #[unsafe(method(copyLanUrl:))]
+        fn copy_lan_url(&self, sender: &NSMenuItem) {
+            actions::copy_url(self, sender, true);
+        }
+        #[unsafe(method(showQr:))]
+        fn show_qr(&self, sender: &NSMenuItem) {
+            actions::show_qr(self, sender);
+        }
         #[unsafe(method(revealFolder:))]
         fn reveal_folder(&self, sender: &NSMenuItem) {
-            let Some(server) = self.server_for(sender) else { return };
-            let folder = server.project.map(|project| project.root).or(server.cwd);
-            if let Some(folder) = folder {
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
-                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
-            }
+            actions::reveal_server_folder(self, sender);
         }
-
         #[unsafe(method(stopServer:))]
         fn stop_server(&self, sender: &NSMenuItem) {
-            if let Some(server) = self.server_for(sender) {
-                self.confirm_and_stop(&server, false);
-            }
+            actions::stop_server(self, sender, false);
         }
-
         #[unsafe(method(forceStopServer:))]
         fn force_stop_server(&self, sender: &NSMenuItem) {
-            if let Some(server) = self.server_for(sender) {
-                self.confirm_and_stop(&server, true);
-            }
+            actions::stop_server(self, sender, true);
+        }
+        #[unsafe(method(stopProject:))]
+        fn stop_project(&self, sender: &NSMenuItem) {
+            actions::stop_project(self, sender);
+        }
+        #[unsafe(method(stopHeavy:))]
+        fn stop_heavy(&self, sender: &NSMenuItem) {
+            actions::stop_heavy(self, sender, false);
+        }
+        #[unsafe(method(forceStopHeavy:))]
+        fn force_stop_heavy(&self, sender: &NSMenuItem) {
+            actions::stop_heavy(self, sender, true);
+        }
+        #[unsafe(method(openCleanup:))]
+        fn open_cleanup(&self, _sender: &NSMenuItem) {
+            self.ivars().cleanup.show();
+        }
+        #[unsafe(method(toggleLogin:))]
+        fn toggle_login(&self, _sender: &NSMenuItem) {
+            actions::toggle_login(self);
         }
     }
 );
 
 impl MenuController {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            servers: RefCell::default(),
+            heavy: RefCell::default(),
+            cleanup: CleanupWindow::new(mtm),
+            symbols: Symbols::new(),
+        });
         // SAFETY: NSObject's init takes no arguments and returns the instance.
         unsafe { msg_send![super(this), init] }
     }
 
-    fn server_for(&self, sender: &NSMenuItem) -> Option<Server> {
-        let index = usize::try_from(sender.tag()).ok()?;
-        self.ivars().servers.borrow().get(index).cloned()
+    fn kit(&self) -> Kit<'_> {
+        let target: &AnyObject = self;
+        Kit { mtm: self.mtm(), target, symbols: &self.ivars().symbols }
     }
 
-    fn confirm_and_stop(&self, server: &Server, force: bool) {
-        let mtm = self.mtm();
-        let primary = if force { strings::CONFIRM_FORCE } else { strings::CONFIRM_STOP };
-        let confirmed = dialogs::ask(
-            mtm,
-            &strings::confirm_title(server, force),
-            &strings::confirm_body(server, force),
-            primary,
-            Some(strings::CANCEL),
-            true,
-        );
-        if !confirmed {
-            return;
-        }
-        let signal = if force { Signal::Kill } else { Signal::Terminate };
-        if let Err(error) = stop(server, signal) {
-            return dialogs::inform(mtm, strings::STOP_FAILED_TITLE, &describe(&error));
-        }
-        if wait_for_exit(server, GRACE) || force {
-            return;
-        }
-        let escalate = dialogs::ask(
-            mtm,
-            strings::STILL_RUNNING_TITLE,
-            strings::STILL_RUNNING_BODY,
-            strings::CONFIRM_FORCE,
-            Some(strings::LEAVE_RUNNING),
-            true,
-        );
-        if escalate && let Err(error) = stop(server, Signal::Kill) {
-            dialogs::inform(mtm, strings::STOP_FAILED_TITLE, &describe(&error));
-        }
-    }
-}
-
-fn describe(error: &KillError) -> String {
-    match error {
-        KillError::Blocked(reason) => strings::blocked(*reason).to_owned(),
-        KillError::ProcessChanged => strings::PROCESS_CHANGED.to_owned(),
-        KillError::Os(os) => os.to_string(),
+    /// Scans ports and memory, then rebuilds the main menu.
+    pub fn refresh_main(&self, menu: &NSMenu) {
+        let servers = scan();
+        let heavy = heavy_processes(HEAVY_MIN_BYTES, HEAVY_LIMIT);
+        let ivars = self.ivars();
+        let snapshot = Snapshot {
+            servers: &servers,
+            heavy: &heavy,
+            lan: netif::lan_ipv4(),
+            cleanup_bytes: ivars.cleanup.total_bytes(),
+            launches_at_login: system::launches_at_login(),
+        };
+        menu_builder::rebuild(&self.kit(), menu, &snapshot);
+        *ivars.servers.borrow_mut() = servers;
+        *ivars.heavy.borrow_mut() = heavy;
     }
 }

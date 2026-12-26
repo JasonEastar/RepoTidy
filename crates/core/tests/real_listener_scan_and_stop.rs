@@ -56,7 +56,7 @@ fn connected_sockets_are_not_reported_as_listeners() {
 fn refuses_to_stop_itself() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = find(listener.local_addr().unwrap().port()).unwrap();
-    assert!(matches!(stop(&server, Signal::Terminate), Err(KillError::Blocked(Blocked::OwnProcess))));
+    assert!(matches!(stop(server.process(), Signal::Terminate), Err(KillError::Blocked(Blocked::OwnProcess))));
 }
 
 /// A free port below the ephemeral range, like a hand-picked dev port.
@@ -97,16 +97,16 @@ fn stops_a_real_child_server() {
     assert_eq!(server.process_name, "nc");
     assert_eq!(server.blocked, None);
     assert!(server.is_dev_server(), "nc on a low port from a project folder");
-    assert!(is_running(&server));
+    assert!(is_running(server.process()));
 
-    stop(&server, Signal::Terminate).unwrap();
+    stop(server.process(), Signal::Terminate).unwrap();
     // The child is a zombie until reaped below: it must already count as exited.
-    assert!(wait_for_exit(&server, Duration::from_secs(3)));
+    assert!(wait_for_exit(server.process(), Duration::from_secs(3)));
     assert!(!child.wait().unwrap().success());
     assert!(find(server.port).is_none());
 
     // Stopping an already-gone process is not an error.
-    stop(&server, Signal::Kill).unwrap();
+    stop(server.process(), Signal::Kill).unwrap();
 }
 
 #[test]
@@ -114,8 +114,8 @@ fn stale_scan_result_never_hits_a_reused_pid() {
     let (mut child, mut server) = spawn_server();
     // Same pid, different start time: what pid reuse looks like.
     server.started_at -= 1;
-    assert!(matches!(stop(&server, Signal::Kill), Err(KillError::ProcessChanged)));
-    assert!(!is_running(&server));
+    assert!(matches!(stop(server.process(), Signal::Kill), Err(KillError::ProcessChanged)));
+    assert!(!is_running(server.process()));
     assert!(child.try_wait().unwrap().is_none(), "the live process must be untouched");
     child.kill().unwrap();
     child.wait().unwrap();

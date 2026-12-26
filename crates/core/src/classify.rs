@@ -12,22 +12,18 @@ use crate::project::Project;
 /// nobody types them into a browser, so they are IPC, not dev servers.
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 
+pub fn is_ephemeral(port: u16) -> bool {
+    port >= FIRST_EPHEMERAL_PORT
+}
+
 /// True when a listener looks like a server the user runs for development.
 /// The caller additionally requires a project folder and a killable process.
 pub fn looks_like_dev_server(port: u16, exe: Option<&Path>, home: Option<&Path>) -> bool {
     let Some(exe) = exe else { return false };
-    if port >= FIRST_EPHEMERAL_PORT {
+    if is_ephemeral(port) {
         return false;
     }
-    // GUI apps and their helpers (browsers, editors, Docker Desktop).
-    // Exception: framework builds of Python ship the interpreter itself as
-    // `Python.app`, wherever they live (Xcode, Homebrew, python.org).
-    let innermost_bundle = exe
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .filter(|name| name.ends_with(".app"))
-        .last();
-    if innermost_bundle.is_some_and(|bundle| bundle != "Python.app") {
+    if is_gui_app_binary(exe) {
         return false;
     }
     // Android SDK (emulator, adb, netsimd): started from the project folder
@@ -37,6 +33,19 @@ pub fn looks_like_dev_server(port: u16, exe: Option<&Path>, home: Option<&Path>)
         return false;
     }
     true
+}
+
+/// True for executables inside an app bundle: GUI apps and their helpers
+/// (browsers, editors, Docker Desktop). Exception: framework builds of Python
+/// ship the interpreter itself as `Python.app`, wherever they live (Xcode,
+/// Homebrew, python.org).
+pub fn is_gui_app_binary(exe: &Path) -> bool {
+    let innermost_bundle = exe
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .filter(|name| name.ends_with(".app"))
+        .last();
+    innermost_bundle.is_some_and(|bundle| bundle != "Python.app")
 }
 
 /// True when the folder a process runs in is plausibly a project the user

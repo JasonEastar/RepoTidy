@@ -32,7 +32,9 @@ pub struct Project {
 /// directory does not swallow every process started from a terminal.
 pub fn detect(cwd: &Path, home: Option<&Path>) -> Option<Project> {
     let is_boundary = |dir: &Path| dir.parent().is_none() || Some(dir) == home;
-    if !cwd.is_absolute() || is_boundary(cwd) {
+    // ~/Library holds app containers and tool data, never the user's projects.
+    let in_library = home.is_some_and(|home| cwd.starts_with(home.join("Library")));
+    if !cwd.is_absolute() || is_boundary(cwd) || in_library {
         return None;
     }
     let marked_root = cwd
@@ -40,8 +42,24 @@ pub fn detect(cwd: &Path, home: Option<&Path>) -> Option<Project> {
         .take_while(|dir| !is_boundary(dir))
         .find(|dir| MARKERS.iter().any(|marker| dir.join(marker).exists()));
     let root = marked_root.unwrap_or(cwd);
-    let name = root.file_name()?.to_string_lossy().into_owned();
-    Some(Project { name, root: root.to_path_buf(), marked: marked_root.is_some() })
+    root.file_name()?;
+    Some(Project { name: friendly_name(root), root: root.to_path_buf(), marked: marked_root.is_some() })
+}
+
+/// Folder names that say nothing on their own: the platform or tier of a
+/// bigger project.
+const GENERIC_NAMES: &[&str] =
+    &["ios", "android", "app", "web", "client", "server", "frontend", "backend", "api", "src", "packages"];
+
+/// Name to show for a project folder: its own name, prefixed by the parent's
+/// when it is generic ("shop/ios" rather than "ios").
+pub fn friendly_name(root: &Path) -> String {
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let parent = root.parent().and_then(Path::file_name).map(|parent| parent.to_string_lossy());
+    match parent {
+        Some(parent) if GENERIC_NAMES.contains(&name.to_lowercase().as_str()) => format!("{parent}/{name}"),
+        _ => name.into_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -90,18 +108,29 @@ mod tests {
     #[test]
     fn walks_up_to_the_nearest_marker() {
         let tree = TempTree::new("up");
-        tree.file("api/Cargo.toml");
-        let project = detect(&tree.dir("api/target/debug"), None).unwrap();
-        assert_eq!(project.name, "api");
+        tree.file("billing/Cargo.toml");
+        let project = detect(&tree.dir("billing/target/debug"), None).unwrap();
+        assert_eq!(project.name, "billing");
     }
 
     #[test]
     fn nearest_marker_wins_in_a_monorepo() {
         let tree = TempTree::new("mono");
         tree.dir("mono/.git");
-        tree.file("mono/apps/web/package.json");
-        assert_eq!(detect(&tree.dir("mono/apps/web/src"), None).unwrap().name, "web");
+        tree.file("mono/apps/storefront/package.json");
+        assert_eq!(detect(&tree.dir("mono/apps/storefront/src"), None).unwrap().name, "storefront");
         assert_eq!(detect(&tree.dir("mono/docs"), None).unwrap().name, "mono");
+    }
+
+    #[test]
+    fn generic_folder_names_are_qualified_by_their_parent() {
+        assert_eq!(friendly_name(Path::new("/code/shop/ios")), "shop/ios");
+        assert_eq!(friendly_name(Path::new("/code/shop/App")), "shop/App");
+        assert_eq!(friendly_name(Path::new("/code/shop")), "shop");
+        assert_eq!(friendly_name(Path::new("/ios")), "ios");
+        let tree = TempTree::new("generic");
+        tree.file("shop/web/package.json");
+        assert_eq!(detect(&tree.dir("shop/web"), None).unwrap().name, "shop/web");
     }
 
     #[test]
@@ -120,6 +149,15 @@ mod tests {
         assert_eq!(detect(&home, Some(&home)), None);
         assert_eq!(detect(Path::new("/"), Some(&home)), None);
         assert_eq!(detect(Path::new("relative/dir"), None), None);
+    }
+
+    #[test]
+    fn app_containers_under_library_are_not_projects() {
+        let tree = TempTree::new("library");
+        let home = tree.dir("home");
+        tree.file("home/Library/Containers/com.docker.docker/Data/package.json");
+        assert_eq!(detect(&tree.dir("home/Library/Containers/com.docker.docker/Data"), Some(&home)), None);
+        assert!(detect(&tree.dir("home/code/Library"), Some(&home)).is_some(), "only the top-level Library");
     }
 
     #[test]
